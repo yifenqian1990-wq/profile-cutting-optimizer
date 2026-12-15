@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+  <title>授权管理中心</title>
+  <style>
+    body { font-family: sans-serif; background: #f0f2f5; padding: 20px; }
+    .card { max-width: 900px; margin: 0 auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+    h2 { border-bottom: 2px solid #eee; padding-bottom: 10px; display: flex; justify-content: space-between; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 12px; border-bottom: 1px solid #eee; text-align: left; }
+    input { padding: 8px; border: 1px solid #ddd; border-radius: 4px; width: 90%; }
+    .btn { padding: 8px 15px; border: none; border-radius: 4px; cursor: pointer; color: white; font-weight: bold; }
+    .btn-add { background: #1890ff; }
+    .btn-save { background: #52c41a; }
+    .btn-del { background: #ff4d4f; }
+  </style>
+</head>
+<body>
+
+<div class="card">
+  <h2>
+    🔐 授权管理 (License Manager)
+    <div>
+      <button class="btn btn-add" onclick="addNewRow()">+ 新增设备</button>
+      <button class="btn btn-save" onclick="saveData()">💾 保存同步</button>
+    </div>
+  </h2>
+  
+  <table id="mainTable">
+    <thead>
+      <tr>
+        <th>设备码 (ID)</th>
+        <th>备注 (Name)</th>
+        <th>到期 (Expire)</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</div>
+
+<script>
+  const TARGET_FILE = 'licenses.json'; 
+  const API_BASE = window.location.origin + '/api';
+  let deviceData = {};
+
+  async function loadData() {
+    try {
+      const res = await fetch(`${API_BASE}/file/${TARGET_FILE}`);
+      const result = await res.json();
+      if(result.success) {
+        deviceData = result.data;
+        render();
+      }
+    } catch(e) { alert("读取失败，请检查后端"); }
+  }
+
+  function render() {
+    const tbody = document.querySelector('#mainTable tbody');
+    tbody.innerHTML = '';
+    for (const [id, info] of Object.entries(deviceData)) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><input type="text" value="${id}" onchange="updateKey('${id}', this.value)"></td>
+        <td><input type="text" value="${info.remark||''}" onchange="updateField('${id}','remark',this.value)"></td>
+        <td><input type="date" value="${info.expireDate||''}" onchange="updateField('${id}','expireDate',this.value)"></td>
+        <td><button class="btn btn-del" onclick="deleteRow('${id}')">删除</button></td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  function updateField(id, f, v) { deviceData[id][f] = v; }
+  function updateKey(old, kn) {
+    if(deviceData[kn]) return alert("已存在");
+    deviceData[kn] = deviceData[old];
+    delete deviceData[old];
+    render();
+  }
+  function addNewRow() {
+    const id = 'DEV-' + Math.random().toString(16).slice(2,8).toUpperCase();
+    deviceData[id] = { remark: '新客户', expireDate: '' };
+    render();
+  }
+  function deleteRow(id) {
+    if(confirm('确定删除?')) { delete deviceData[id]; render(); }
+  }
+  async function saveData() {
+    const res = await fetch(`${API_BASE}/file/${TARGET_FILE}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(deviceData)
+    });
+    const r = await res.json();
+    if(r.success) alert('✅ 保存成功');
+  }
+
+  window.onload = loadData;
+</script>
+</body>
+</html>
