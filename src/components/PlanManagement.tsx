@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Trash2, FileText, CalendarDays, Edit2, GripVertical, Play } from "lucide-react";
+import { Trash2, FileText, CalendarDays, Edit2, GripVertical, Play, RotateCcw } from "lucide-react";
 import { SavedPlan, OrderColumn, ProfileSalesItem, Settings, PurchaseItem } from "../lib/optimizer";
 import { ResultsView } from "./ResultsView";
 import { cn, useTableState } from "@/lib/utils";
@@ -20,11 +20,12 @@ interface PlanManagementProps {
   onUtilizeOffcuts?: (planId: string) => void;
   onDeletePlan?: (planId: string, revokeRelated: boolean) => void;
   onRenamePlan?: (planId: string, newName: string) => void;
+  onReenterOptimization?: (plan: SavedPlan) => void;
   settings: Settings;
   isActive?: boolean;
 }
 
-export const PlanManagement = React.memo(function PlanManagement({ savedPlans, setSavedPlans, columns, salesData, purchases = [], onSaleFromPlan, onBatchSaleFromPlans, onUtilizeOffcuts, onDeletePlan, onRenamePlan, settings, isActive }: PlanManagementProps) {
+export const PlanManagement = React.memo(function PlanManagement({ savedPlans, setSavedPlans, columns, salesData, purchases = [], onSaleFromPlan, onBatchSaleFromPlans, onUtilizeOffcuts, onDeletePlan, onRenamePlan, onReenterOptimization, settings, isActive }: PlanManagementProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [sortBy, setSortBy] = useTableState<'name' | 'time' | 'status'>('plan_management_sort', 'time');
 
@@ -438,6 +439,16 @@ export const PlanManagement = React.memo(function PlanManagement({ savedPlans, s
                 {selectedPlan.name}
               </h2>
               <div className="flex items-center gap-3">
+                <Button 
+                  variant="outline" 
+                  size="sm" 
+                  className="h-8 gap-1 border-blue-200 text-blue-700 bg-blue-50 hover:bg-blue-100"
+                  onClick={() => onReenterOptimization?.(selectedPlan)}
+                  title="重新进入优化项目"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  重新进入优化项目
+                </Button>
                 <Button 
                   variant="outline" 
                   size="sm" 
