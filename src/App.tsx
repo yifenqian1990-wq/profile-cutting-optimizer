@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
-import { get, set } from 'idb-keyval';
+import { get, set, del } from 'idb-keyval';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -748,18 +748,21 @@ export default function App() {
       const rawHistory = await get(storageKey);
       let history = Array.isArray(rawHistory) ? rawHistory : [];
       
-      // Migrate old localStorage data if needed
+      // Migrate old localStorage data once if needed
       let oldHistoryData = null;
       try {
         oldHistoryData = localStorage.getItem(storageKey);
       } catch (e) {}
-      if (oldHistoryData && history.length === 0) {
+      if (oldHistoryData && history.length === 0 && rawHistory === undefined) {
         try {
           const parsed = JSON.parse(oldHistoryData);
           if (Array.isArray(parsed)) {
             history = parsed.map((item: any) => ({ ...item, handle: null }));
             await set(storageKey, history);
           }
+        } catch (e) {}
+        try {
+          localStorage.removeItem(storageKey);
         } catch (e) {}
       }
 
@@ -798,8 +801,13 @@ export default function App() {
       const storageKey = effectiveMode === 'engineering'
         ? 'wire-optimizer-engineering-history'
         : 'wire-optimizer-optimization-history';
-      const rawHistory = await get(storageKey);
-      let history = Array.isArray(rawHistory) ? rawHistory : [];
+      let history: any[] = [];
+      try {
+        const rawHistory = await get(storageKey);
+        history = Array.isArray(rawHistory) ? rawHistory : [];
+      } catch (readErr: any) {
+        reportClientLog('warn', 'SaveHistory', `读取历史主列表失败: ${readErr?.message}`);
+      }
       
       let targetId = Date.now().toString();
       let preservedHandle = fileHandle;
@@ -811,7 +819,7 @@ export default function App() {
           item && (item.name === oldName || item.name.replace(/\.[^/.]+$/, "") === cleanOld)
         );
         if (existingIndex !== -1) {
-          targetId = history[existingIndex].id;
+          targetId = history[existingIndex].id || targetId;
           if (!preservedHandle && history[existingIndex].handle) {
             preservedHandle = history[existingIndex].handle;
           }
@@ -821,9 +829,41 @@ export default function App() {
           item && (item.name === filename || item.name.replace(/\.[^/.]+$/, "") === cleanFilename)
         );
         if (existingIndex !== -1) {
-          targetId = history[existingIndex].id;
+          targetId = history[existingIndex].id || targetId;
           if (!preservedHandle && history[existingIndex].handle) {
             preservedHandle = history[existingIndex].handle;
+          }
+        }
+      }
+
+      // 将旧记录中仍内联的大体积 data 迁移到独立键中，从而彻底瘦身主列表 storageKey
+      for (const oldItem of history) {
+        if (oldItem && oldItem.id && oldItem.data && typeof oldItem.data === 'object') {
+          try {
+            const existingInd = await get(`history_item_data_${oldItem.id}`);
+            if (!existingInd) {
+              await set(`history_item_data_${oldItem.id}`, oldItem.data);
+            }
+          } catch (_) {}
+        }
+      }
+
+      // 完整工程数据独立持久化存储到单独键中；若配额紧张，清理 5 条以外最旧数据的独立缓存后重试
+      if (projectData && typeof projectData === 'object') {
+        try {
+          await set(`history_item_data_${targetId}`, projectData);
+        } catch (indErr: any) {
+          reportClientLog('warn', 'SaveHistory', `独立存储工程数据首次失败(${indErr?.name}): ${indErr?.message}，尝试清理旧缓存后重试`);
+          try {
+            const staleItems = history.slice(4);
+            for (const stale of staleItems) {
+              if (stale?.id) {
+                try { await del(`history_item_data_${stale.id}`); } catch (_) {}
+              }
+            }
+            await set(`history_item_data_${targetId}`, projectData);
+          } catch (retryErr: any) {
+            reportClientLog('warn', 'SaveHistory', `独立缓存工程数据重试仍失败: ${retryErr?.message}`);
           }
         }
       }
@@ -831,7 +871,7 @@ export default function App() {
       const newRecord = {
         id: targetId,
         name: filename,
-        data: projectData,
+        data: null,
         handle: preservedHandle,
         timestamp: new Date().toISOString()
       };
@@ -846,27 +886,37 @@ export default function App() {
         return !isMatchNew && !isMatchOld;
       });
       
-      const newHistory = [newRecord, ...history].slice(0, 10);
+      // 剔除所有条目的内联大体积 data，主列表永远只保存纯轻量元数据和句柄引用（仅几 KB）
+      const newHistory = [newRecord, ...history].slice(0, 10).map((item: any) => ({
+        id: item.id || Date.now().toString(),
+        name: item.name,
+        data: null,
+        handle: item.handle || null,
+        timestamp: item.timestamp || new Date().toISOString()
+      }));
+
       try {
         await set(storageKey, newHistory);
         if (effectiveMode === mainMode) {
           setHistoryList(newHistory);
         }
-      } catch (storageErr) {
-        console.warn("存储完整工程数据超限，启用句柄优先轻量模式存储:", storageErr);
-        // 关键安全守护：优先保留物理文件句柄 handle！绝不能因为数据大而丢掉 handle
+      } catch (storageErr: any) {
+        reportClientLog('warn', 'SaveHistory', `写入轻量历史主列表失败(${storageErr?.name}): ${storageErr?.message}，尝试剥离异常句柄后重试`);
         try {
-          const lightweightRecord = { ...newRecord, data: preservedHandle ? null : projectData };
-          const fallbackHistory = [lightweightRecord, ...history].slice(0, 10);
-          await set(storageKey, fallbackHistory);
+          const safeHistory = newHistory.map((item: any, idx: number) => ({
+            ...item,
+            handle: idx === 0 ? item.handle : null
+          }));
+          await set(storageKey, safeHistory);
           if (effectiveMode === mainMode) {
-            setHistoryList(fallbackHistory);
+            setHistoryList(safeHistory);
           }
-        } catch (secondErr) {
-          console.error("保存历史记录失败:", secondErr);
+        } catch (secondErr: any) {
+          reportClientLog('error', 'SaveHistory', `历史记录主列表最终写入失败: ${secondErr?.message}`, null, secondErr?.stack);
         }
       }
-    } catch (e) {
+    } catch (e: any) {
+      reportClientLog('error', 'SaveHistory', `saveToHistory 异常: ${e?.message}`, null, e?.stack);
       console.error("Failed to save history:", e);
     }
   };
@@ -929,7 +979,13 @@ export default function App() {
         }
       }
 
-      const dataToWrite = targetItem.data || buildCurrentProjectData();
+      let cachedItemData = targetItem.data;
+      if (!cachedItemData && targetItem.id) {
+        try {
+          cachedItemData = await get(`history_item_data_${targetItem.id}`);
+        } catch (_) {}
+      }
+      const dataToWrite = cachedItemData || buildCurrentProjectData();
       const jsonText = JSON.stringify(dataToWrite, null, 2);
       const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
       const writable = await withSaveTimeout(handle.createWritable({ keepExistingData: false }), '打开文件写入流', 8000);
@@ -1011,18 +1067,85 @@ export default function App() {
     await pickExistingFileDirectly(item, true);
   };
 
-  const deleteHistoryItem = async (itemId: string, e: React.MouseEvent) => {
+  const deleteHistoryItem = async (itemId: string, e: React.MouseEvent, itemName?: string) => {
     e.stopPropagation();
+    const storageKey = mainMode === 'engineering' ? 'wire-optimizer-engineering-history' : 'wire-optimizer-optimization-history';
+    reportClientLog('info', 'HistoryDelete', `用户点击删除历史记录: id=${itemId}, name=${itemName || ''}`);
     try {
-      const storageKey = mainMode === 'engineering' ? 'wire-optimizer-engineering-history' : 'wire-optimizer-optimization-history';
-      const rawHistory = await get(storageKey);
-      const history = Array.isArray(rawHistory) ? rawHistory : [];
-      const updated = history.filter((item: any) => item && item.id !== itemId);
-      await set(storageKey, updated);
-      setHistoryList(updated.slice(0, 10));
+      // 第一步：优先删除独立大体积缓存键，立即释放 IndexedDB 存储空间
+      if (itemId) {
+        try {
+          await del(`history_item_data_${itemId}`);
+        } catch (delErr: any) {
+          reportClientLog('warn', 'HistoryDelete', `删除独立缓存键警告: ${delErr?.message}`);
+        }
+      }
+
+      // 第二步：读取当前历史列表（若读取失败则回退到内存列表 historyList）
+      let history: any[] = [];
+      try {
+        const rawHistory = await get(storageKey);
+        history = Array.isArray(rawHistory) ? rawHistory : historyList;
+      } catch (getErr: any) {
+        reportClientLog('warn', 'HistoryDelete', `读取历史列表异常，改用内存列表: ${getErr?.message}`);
+        history = historyList;
+      }
+
+      const filtered = history.filter((item: any) => {
+        if (!item) return false;
+        if (itemId && item.id !== undefined && item.id !== null) {
+          return item.id !== itemId;
+        }
+        return itemName ? item.name !== itemName : true;
+      });
+
+      // 第三步：将剩余记录中的内联大体积 data 迁移至独立键并从主列表中剥离，避免重写大数组触发 QuotaExceededError
+      for (const rem of filtered) {
+        if (rem && rem.id && rem.data && typeof rem.data === 'object') {
+          try {
+            const exists = await get(`history_item_data_${rem.id}`);
+            if (!exists) {
+              await set(`history_item_data_${rem.id}`, rem.data);
+            }
+          } catch (_) {}
+        }
+      }
+
+      const lightweightUpdated = filtered.slice(0, 10).map((item: any) => ({
+        id: item.id,
+        name: item.name,
+        data: null,
+        handle: item.handle || null,
+        timestamp: item.timestamp
+      }));
+
+      try {
+        if (lightweightUpdated.length === 0) {
+          await set(storageKey, []);
+        } else {
+          await set(storageKey, lightweightUpdated);
+        }
+      } catch (setErr: any) {
+        reportClientLog('warn', 'HistoryDelete', `轻量列表写回失败(${setErr?.name}): ${setErr?.message}，尝试剥离句柄后写回`);
+        // 兜底：若某个历史句柄损坏导致 DataCloneError，去掉 handle 保留基础记录确保删除操作成功
+        const fallbackUpdated = lightweightUpdated.map((item: any) => ({
+          ...item,
+          handle: null
+        }));
+        await set(storageKey, fallbackUpdated);
+      }
+
+      try {
+        localStorage.removeItem(storageKey);
+      } catch (_) {}
+
+      setHistoryList(lightweightUpdated);
+      reportClientLog('info', 'HistoryDelete', `删除历史记录成功: id=${itemId}, 剩余=${lightweightUpdated.length}条`);
       toast.success("已删除该本地缓存记录");
-    } catch (err) {
-      toast.error("删除缓存记录失败");
+    } catch (err: any) {
+      reportClientLog('error', 'HistoryDelete', `删除缓存记录失败(${err?.name}): ${err?.message}`, null, err?.stack);
+      console.error("Failed to delete history item:", err);
+      toast.error(`删除缓存记录失败：${err?.message || '浏览器存储受限'}`);
     }
   };
 
@@ -1752,90 +1875,91 @@ export default function App() {
   };
 
   const handleHistoryItemClick = async (item: any) => {
-    const applyCachedDataFallback = () => {
-      if (!item.data) return false;
-      if (validateAndApplyImportedData(item.data, true)) {
-        if (mainMode === 'engineering') {
-          setCurrentProjectName(item.name.replace(/\.[^/.]+$/, ""));
-          updateProjectHandle(null);
-        } else {
-          setCurrentOptimizationName(item.name.replace(/\.[^/.]+$/, ""));
-          updateOptimizationHandle(null);
+    if (!item) return;
+    reportClientLog('info', 'HistoryClick', `点击历史项: ${item.name}, hasHandle=${Boolean(item.handle)}, hasData=${Boolean(item.data)}`);
+    const toastId = toast.loading(`正在加载「${item.name}」...`);
+
+    // 辅助函数：从本地缓存中加载工程数据
+    const applyFromCachedData = async (reasonNotice?: string): Promise<boolean> => {
+      let cached = item.data;
+      if (!cached && item.id) {
+        try {
+          cached = await get(`history_item_data_${item.id}`);
+        } catch (_) {}
+      }
+      if (cached && typeof cached === 'object') {
+        reportClientLog('info', 'HistoryClick', `从本地缓存成功恢复工程数据: ${item.name}`);
+        const ok = await applyImportedParsedData(cached, item.name, item.handle || null);
+        reportClientLog('info', 'HistoryClick', `applyImportedParsedData 执行结果: ok=${ok}, name=${item.name}`);
+        if (ok) {
+          toast.dismiss(toastId);
+          if (reasonNotice) {
+            toast.info(reasonNotice);
+          } else {
+            toast.success(`已加载本地工程：${item.name}`);
+          }
+          setHistoryFolderOpen(false);
+          return true;
         }
-        return true;
       }
       return false;
     };
 
     try {
+      let loaded = false;
+
+      // 步骤 1：若存在本地文件句柄，优先尝试非阻塞快速读取（超时设为 1200ms，严禁调用可能死锁挂起的 requestPermission！）
       if (item.handle) {
+        const handle = item.handle;
         try {
-          const handle = item.handle;
-          let hasAccess = false;
-          if (typeof handle.queryPermission === 'function') {
-            const rwPerm = await handle.queryPermission({ mode: 'readwrite' });
-            if (rwPerm === 'granted') {
-              hasAccess = true;
-            } else if (typeof handle.requestPermission === 'function') {
-              const reqRw = await handle.requestPermission({ mode: 'readwrite' });
-              if (reqRw === 'granted') {
-                hasAccess = true;
-              } else {
-                const readPerm = await handle.queryPermission({ mode: 'read' });
-                if (readPerm === 'granted') {
-                  hasAccess = true;
-                } else {
-                  const reqRead = await handle.requestPermission({ mode: 'read' });
-                  hasAccess = reqRead === 'granted';
-                }
+          const file = await withSaveTimeout(handle.getFile(), '快速读取本地文件', 1200);
+          if (file) {
+            reportClientLog('info', 'HistoryClick', `从本地文件句柄读取成功: ${file.name}, 大小: ${file.size}字节`);
+            const rawText = await readFileAsText(file);
+            const cleanText = rawText.replace(/^\uFEFF/, '').trim();
+            if (cleanText) {
+              const parsedData = JSON.parse(cleanText);
+              const ok = await applyImportedParsedData(parsedData, item.name, handle);
+              if (ok) {
+                loaded = true;
+                toast.dismiss(toastId);
+                toast.success(`已成功加载本地文件：${item.name}`);
+                setHistoryFolderOpen(false);
+                try {
+                  await set(`history_item_data_${item.id}`, parsedData);
+                } catch (_) {}
+                return;
               }
             }
-          } else {
-            hasAccess = true;
           }
-
-          if (!hasAccess) {
-            if (applyCachedDataFallback()) {
-              toast.info("未授予原文件访问权限，已加载本地缓存副本");
-              setHistoryFolderOpen(false);
-              return;
-            }
-            toast.error("拒绝访问文件。");
-            return;
-          }
-
-          const file = await handle.getFile();
-          const text = (await readFileAsText(file)).replace(/^\uFEFF/, '').trim();
-          const data = JSON.parse(text);
-          if (validateAndApplyImportedData(data)) {
-            if (mainMode === 'engineering') {
-              setCurrentProjectName(item.name.replace(/\.[^/.]+$/, ""));
-              updateProjectHandle(handle);
-              setSavedEngRev(engRev);
-            } else {
-              setCurrentOptimizationName(item.name.replace(/\.[^/.]+$/, ""));
-              updateOptimizationHandle(handle);
-              setSavedOptRev(optRev);
-            }
-            setHistoryFolderOpen(false);
-          }
-          return;
-        } catch (handleErr) {
-          if (applyCachedDataFallback()) {
-            toast.info("原本地文件不可访问，已加载本地缓存数据");
-            setHistoryFolderOpen(false);
-            return;
-          }
-          throw handleErr;
-        }
-      } else if (item.data) {
-        if (applyCachedDataFallback()) {
-          setHistoryFolderOpen(false);
+        } catch (handleErr: any) {
+          reportClientLog('warn', 'HistoryClick', `快速读取 handle 失败或未授权(${handleErr?.name}): ${handleErr?.message}`);
         }
       }
-    } catch (e) {
+
+      // 步骤 2：未通过句柄即时读取时，立即使用本地完整缓存秒开加载！
+      if (!loaded) {
+        const cachedOk = await applyFromCachedData(
+          item.handle ? "已为您加载本地工程缓存副本（原文件暂未授权直接读取）" : undefined
+        );
+        if (cachedOk) {
+          return;
+        }
+      }
+
+      // 步骤 3：兜底机制——句柄读取受阻且本地无任何缓存时，弹出明确引导并调起选择器重新定位该文件
+      toast.dismiss(toastId);
+      reportClientLog('warn', 'HistoryClick', `句柄读取失败且无有效缓存副本，引导用户重新点选: ${item.name}`);
+      toast.info(`重新连接本地文件「${item.name}」`, {
+        description: "原文件访问权限已过期且本地无缓存，请在弹出的文件窗口中重新选择该文件。",
+        duration: 6000
+      });
+      await openLocalProjectWithHandle(item.handle);
+    } catch (e: any) {
+      toast.dismiss(toastId);
+      reportClientLog('error', 'HistoryClick', `加载历史记录终极异常: ${e?.message}`, null, e?.stack);
       console.error(e);
-      toast.error("读取文件失败，文件可能已被移动或删除。");
+      toast.error(`读取历史记录失败：${e?.message || '文件可能已被移动或删除'}`);
     }
   };
 
@@ -2218,51 +2342,43 @@ export default function App() {
                   {historyList.length > 0 ? (
                     <div className="grid gap-2 mt-4">
                       {historyList.map(item => (
-                        <Button 
+                        <div 
                           key={item.id} 
-                          variant="outline" 
-                          className="justify-start text-left h-auto py-3 px-4 flex flex-col items-start gap-1 relative w-full group"
+                          role="button"
+                          tabIndex={0}
+                          className="w-full text-left py-3 px-4 flex flex-col items-start gap-1 rounded-lg border border-black/10 hover:border-orange-500 hover:bg-orange-50/20 cursor-pointer transition-all group bg-white shadow-xs"
                           onClick={() => handleHistoryItemClick(item)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleHistoryItemClick(item);
+                            }
+                          }}
                         >
                           <div className="font-semibold flex items-center justify-between w-full gap-2">
-                            <span className="truncate">{item.name}</span>
+                            <span className="truncate group-hover:text-orange-600 transition-colors">{item.name}</span>
                             <div className="flex items-center gap-1 flex-shrink-0">
                               {item.handle && canUseNativeFilePicker && (
-                                <span
-                                  role="button"
-                                  tabIndex={0}
-                                  className="text-black/40 hover:text-orange-600 p-1 cursor-pointer"
+                                <button
+                                  type="button"
+                                  className="text-black/40 hover:text-orange-600 p-1 rounded hover:bg-orange-100 transition-colors"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     importFromLocalFile(item.handle);
                                   }}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter' || e.key === ' ') {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      importFromLocalFile(item.handle);
-                                    }
-                                  }}
                                   title="从该文件所在位置导入其他文件"
                                 >
                                   <FolderOpen className="h-4 w-4" />
-                                </span>
+                                </button>
                               )}
-                              <span
-                                role="button"
-                                tabIndex={0}
-                                className="text-black/30 hover:text-red-600 p-1 cursor-pointer"
-                                onClick={(e) => deleteHistoryItem(item.id, e)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' || e.key === ' ') {
-                                    e.preventDefault();
-                                    deleteHistoryItem(item.id, e as any);
-                                  }
-                                }}
+                              <button
+                                type="button"
+                                className="text-black/30 hover:text-red-600 p-1 rounded hover:bg-red-50 transition-colors"
+                                onClick={(e) => deleteHistoryItem(item.id, e, item.name)}
                                 title="删除该条缓存记录"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
-                              </span>
+                              </button>
                             </div>
                           </div>
                           <div className="flex items-center justify-between w-full gap-2 text-xs text-black/40">
@@ -2293,7 +2409,7 @@ export default function App() {
                               </div>
                             )}
                           </div>
-                        </Button>
+                        </div>
                       ))}
                     </div>
                   ) : (
