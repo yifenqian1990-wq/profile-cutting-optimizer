@@ -15,27 +15,14 @@ export interface ExportColumn<T> {
   getValue: (item: T, index: number) => any;
 }
 
-/**
- * 通用 Excel 导出工具：
- * 1. 自适应列宽
- * 2. 文字/数字居中对齐
- * 3. 数值 0 正常显示
- * 4. 自动生成最左侧序号列
- * 5. 包含采购单号等字段
- */
-export function exportToExcel<T>({
-  filename,
-  sheetName = 'Sheet1',
-  columns,
-  data,
-  includeIndex = true,
-}: {
-  filename: string;
-  sheetName?: string;
+export interface ExportSheet<T = any> {
+  sheetName: string;
   columns: ExportColumn<T>[];
   data: T[];
   includeIndex?: boolean;
-}) {
+}
+
+function createExportSheet<T>({ columns, data, includeIndex = true }: Omit<ExportSheet<T>, 'sheetName'>) {
   const headers: string[] = [];
   if (includeIndex) {
     headers.push('序号');
@@ -62,7 +49,7 @@ export function exportToExcel<T>({
   const aoa = [headers, ...rows];
   const ws = XLSX.utils.aoa_to_sheet(aoa);
 
-  // 1. 自适应列宽 (Auto-fit column width)
+  // 1. 自适应列宽 (Auto-fit column width)，过长内容封顶，避免单列撑爆表格
   const colWidths: { wch: number }[] = [];
   for (let colIdx = 0; colIdx < headers.length; colIdx++) {
     let maxLen = getVisualWidth(headers[colIdx]);
@@ -73,8 +60,8 @@ export function exportToExcel<T>({
         maxLen = cellLen;
       }
     }
-    // 增加适当内边距，最小列宽 8
-    colWidths.push({ wch: Math.max(maxLen + 4, 8) });
+    // 增加适当内边距，最小列宽 8，最大列宽 60
+    colWidths.push({ wch: Math.min(Math.max(maxLen + 4, 8), 60) });
   }
   ws['!cols'] = colWidths;
 
@@ -93,11 +80,59 @@ export function exportToExcel<T>({
         };
       }
     }
+    // 3. 表头自动筛选
+    ws['!autofilter'] = { ref: ws['!ref'] };
   }
 
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, sheetName);
+  return ws;
+}
 
+function writeWorkbook(filename: string, wb: XLSX.WorkBook) {
   const finalFilename = filename.endsWith('.xlsx') ? filename : `${filename.replace(/\.csv$/, '')}.xlsx`;
   XLSX.writeFile(wb, finalFilename);
+}
+
+/**
+ * 通用 Excel 导出工具：
+ * 1. 自适应列宽
+ * 2. 文字/数字居中对齐
+ * 3. 数值 0 正常显示
+ * 4. 自动生成最左侧序号列
+ * 5. 包含采购单号等字段
+ */
+export function exportToExcel<T>({
+  filename,
+  sheetName = 'Sheet1',
+  columns,
+  data,
+  includeIndex = true,
+}: {
+  filename: string;
+  sheetName?: string;
+  columns: ExportColumn<T>[];
+  data: T[];
+  includeIndex?: boolean;
+}) {
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, createExportSheet({ columns, data, includeIndex }), sheetName);
+  writeWorkbook(filename, wb);
+}
+
+/** 多工作表 Excel 导出：每个 sheet 与 exportToExcel 相同的列宽/对齐/筛选处理 */
+export function exportSheetsToExcel({
+  filename,
+  sheets,
+}: {
+  filename: string;
+  sheets: ExportSheet[];
+}) {
+  const wb = XLSX.utils.book_new();
+  sheets.forEach(sheet => {
+    XLSX.utils.book_append_sheet(
+      wb,
+      createExportSheet({ columns: sheet.columns, data: sheet.data, includeIndex: sheet.includeIndex }),
+      sheet.sheetName
+    );
+  });
+  writeWorkbook(filename, wb);
 }

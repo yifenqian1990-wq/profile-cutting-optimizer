@@ -1,13 +1,49 @@
 import React, { useState, useMemo } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Trash2, FileText, CalendarDays, Edit2, GripVertical, Play, RotateCcw } from "lucide-react";
+import { Trash2, FileText, CalendarDays, Edit2, GripVertical, Play, RotateCcw, FileDown } from "lucide-react";
 import { SavedPlan, OrderColumn, ProfileSalesItem, Settings, PurchaseItem } from "../lib/optimizer";
 import { ResultsView } from "./ResultsView";
 import { cn, useTableState } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
+import { exportSheetsToExcel } from "../lib/exportUtils";
+
+
+interface UnmatchedDetailRow {
+  profileName: string;
+  planName: string;
+  createdAt: string;
+  status: string;
+  model: string;
+  color: string;
+  lengthMm: number;
+  unmatchedQty: number;
+  totalQty: number;
+  matchedQty: number;
+  source: string;
+  reason: string;
+}
+
+interface UnmatchedSummaryRow {
+  profileName: string;
+  model: string;
+  color: string;
+  lengthMm: number;
+  unmatchedQty: number;
+  planCount: number;
+  planDetail: string;
+}
+
+// 与销料分配（ProfileSalesTable 的 getMaterialKey）保持一致的长度归一化：米/毫米统一成毫米
+const toLengthMm = (len: number | string) => {
+  const n = parseFloat(String(len)) || 0;
+  return n < 100 ? Math.round(n * 1000) : Math.round(n);
+};
+
+const unmatchedMaterialKey = (model: string, color: string, length: number | string) =>
+  `${String(model || '').trim().toLowerCase()}|${String(color || '').trim().toLowerCase()}|${toLengthMm(length)}`;
 
 interface PlanManagementProps {
   savedPlans: SavedPlan[];
@@ -158,6 +194,176 @@ export const PlanManagement = React.memo(function PlanManagement({ savedPlans, s
     toast.success(`已导入 ${unsoldIds.length} 个套裁单`);
   };
 
+  // 所有套裁单中没有匹配成功的型材：
+  // - 已销料单：该规格用量减去已扣减到该单列的数量，差额即未匹配
+  // - 未销料单：型材销料表中根本没有同型号/颜色/长度规格的，计为未匹配（提前暴露，免得导入时才发现）
+  const unmatchedExport = useMemo(() => {
+    const salesKeys = new Set(salesData.map(item => unmatchedMaterialKey(item.model, item.color, item.length)));
+    // 型材名称按型号到采购单管理里找：优先同型号+同颜色，其次只按型号，取第一个非空名称
+    const profileNameByModelColor = new Map<string, string>();
+    const profileNameByModel = new Map<string, string>();
+    purchases.forEach(pur => {
+      const name = (pur.profileName || '').trim();
+      if (!name) return;
+      const modelKey = String(pur.model || '').trim().toLowerCase();
+      const modelColorKey = `${modelKey}|${String(pur.color || '').trim().toLowerCase()}`;
+      if (!profileNameByModelColor.has(modelColorKey)) profileNameByModelColor.set(modelColorKey, name);
+      if (!profileNameByModel.has(modelKey)) profileNameByModel.set(modelKey, name);
+    });
+    const lookupProfileName = (model: string, color: string) =>
+      profileNameByModelColor.get(`${String(model || '').trim().toLowerCase()}|${String(color || '').trim().toLowerCase()}`)
+      || profileNameByModel.get(String(model || '').trim().toLowerCase())
+      || '';
+    const detailRows: UnmatchedDetailRow[] = [];
+
+    sortedPlans.forEach(plan => {
+      const planCol = columns?.find(c => c.name === plan.name);
+      // 该单每个规格已实际扣减到销料表的数量
+      const allocatedByKey = new Map<string, number>();
+      if (planCol) {
+        salesData.forEach(item => {
+          const qty = item.orders?.[planCol.id] || 0;
+          if (qty > 0) {
+            const key = unmatchedMaterialKey(item.model, item.color, item.length);
+            allocatedByKey.set(key, (allocatedByKey.get(key) || 0) + qty);
+          }
+        });
+      }
+
+      // 按 规格 + 来源（定尺/库存/采购单号）聚合该单用量
+      const usageByKey = new Map<string, { materialKey: string; model: string; color: string; lengthMm: number; source: string; totalQty: number }>();
+      (plan.results?.summaries || []).forEach(s => {
+        (s.patterns || []).forEach(p => {
+          const key = unmatchedMaterialKey(s.model, s.color, p.originalLength);
+          const source = String(s.originalLength ?? '');
+          const groupKey = `${key}|${source}`;
+          const existing = usageByKey.get(groupKey);
+          if (existing) {
+            existing.totalQty += p.count;
+          } else {
+            usageByKey.set(groupKey, {
+              materialKey: key,
+              model: String(s.model || '').trim(),
+              color: s.color || '',
+              lengthMm: toLengthMm(p.originalLength),
+              source,
+              totalQty: p.count,
+            });
+          }
+        });
+      });
+
+      // 同一规格可能有多个来源（定尺+库存），已扣减量按规格总量抵扣，避免重复计算未匹配
+      const remainingAllocated = new Map(allocatedByKey);
+      usageByKey.forEach(usage => {
+        const key = usage.materialKey;
+        const inSalesTable = salesKeys.has(key);
+        let matchedQty = 0;
+        let unmatchedQty = 0;
+        let reason = '';
+        if (planCol) {
+          matchedQty = Math.min(usage.totalQty, remainingAllocated.get(key) || 0);
+          remainingAllocated.set(key, (remainingAllocated.get(key) || 0) - matchedQty);
+          unmatchedQty = usage.totalQty - matchedQty;
+          reason = inSalesTable ? '销料表有此规格，但未扣减到该套裁单' : '型材销料表中无此规格';
+        } else if (!inSalesTable) {
+          unmatchedQty = usage.totalQty;
+          reason = '未销料，且型材销料表中无此规格';
+        }
+        if (unmatchedQty > 0) {
+          detailRows.push({
+            profileName: lookupProfileName(usage.model, usage.color),
+            planName: plan.name,
+            createdAt: plan.createdAt ? new Date(plan.createdAt).toLocaleString() : '',
+            status: planCol ? '部分销料' : '未销料',
+            model: usage.model,
+            color: usage.color,
+            lengthMm: usage.lengthMm,
+            unmatchedQty,
+            totalQty: usage.totalQty,
+            matchedQty,
+            source: usage.source,
+            reason,
+          });
+        }
+      });
+    });
+
+    // 汇总：同型号/颜色/长度跨套裁单合并
+    const summaryMap = new Map<string, UnmatchedSummaryRow & { plans: Map<string, number> }>();
+    detailRows.forEach(row => {
+      const key = unmatchedMaterialKey(row.model, row.color, row.lengthMm);
+      let entry = summaryMap.get(key);
+      if (!entry) {
+        entry = { profileName: row.profileName, model: row.model, color: row.color, lengthMm: row.lengthMm, unmatchedQty: 0, planCount: 0, planDetail: '', plans: new Map() };
+        summaryMap.set(key, entry);
+      }
+      entry.unmatchedQty += row.unmatchedQty;
+      entry.plans.set(row.planName, (entry.plans.get(row.planName) || 0) + row.unmatchedQty);
+    });
+    const summaryRows: UnmatchedSummaryRow[] = Array.from(summaryMap.values())
+      .map(({ plans, ...rest }) => ({
+        ...rest,
+        planCount: plans.size,
+        planDetail: Array.from(plans.entries()).map(([name, qty]) => `${name}×${qty}`).join('；'),
+      }))
+      .sort((a, b) => a.profileName.localeCompare(b.profileName) || a.model.localeCompare(b.model) || a.color.localeCompare(b.color) || a.lengthMm - b.lengthMm);
+
+    return {
+      detailRows,
+      summaryRows,
+      totalQty: detailRows.reduce((sum, r) => sum + r.unmatchedQty, 0),
+      planCount: new Set(detailRows.map(r => r.planName)).size,
+    };
+  }, [sortedPlans, columns, salesData, purchases]);
+
+  const handleExportUnmatched = () => {
+    const { detailRows, summaryRows, totalQty, planCount } = unmatchedExport;
+    if (detailRows.length === 0) {
+      toast.info("所有套裁单的型材均已匹配，没有未匹配数据");
+      return;
+    }
+    const now = new Date();
+    const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    exportSheetsToExcel({
+      filename: `未匹配型材汇总_${dateStr}.xlsx`,
+      sheets: [
+        {
+          sheetName: '未匹配汇总',
+          data: summaryRows,
+          columns: [
+            { header: '型材名称', getValue: (r: UnmatchedSummaryRow) => r.profileName },
+            { header: '型材型号', getValue: (r: UnmatchedSummaryRow) => r.model },
+            { header: '颜色', getValue: (r: UnmatchedSummaryRow) => r.color },
+            { header: '规格长度(mm)', getValue: (r: UnmatchedSummaryRow) => r.lengthMm },
+            { header: '未匹配数量(支)', getValue: (r: UnmatchedSummaryRow) => r.unmatchedQty },
+            { header: '涉及套裁单数', getValue: (r: UnmatchedSummaryRow) => r.planCount },
+            { header: '套裁单明细', getValue: (r: UnmatchedSummaryRow) => r.planDetail },
+          ],
+        },
+        {
+          sheetName: '未匹配明细',
+          data: detailRows,
+          columns: [
+            { header: '套裁单', getValue: (r: UnmatchedDetailRow) => r.planName },
+            { header: '保存时间', getValue: (r: UnmatchedDetailRow) => r.createdAt },
+            { header: '销料状态', getValue: (r: UnmatchedDetailRow) => r.status },
+            { header: '型材名称', getValue: (r: UnmatchedDetailRow) => r.profileName },
+            { header: '型材型号', getValue: (r: UnmatchedDetailRow) => r.model },
+            { header: '颜色', getValue: (r: UnmatchedDetailRow) => r.color },
+            { header: '规格长度(mm)', getValue: (r: UnmatchedDetailRow) => r.lengthMm },
+            { header: '未匹配数量(支)', getValue: (r: UnmatchedDetailRow) => r.unmatchedQty },
+            { header: '该单该规格总用量(支)', getValue: (r: UnmatchedDetailRow) => r.totalQty },
+            { header: '已匹配数量(支)', getValue: (r: UnmatchedDetailRow) => r.matchedQty },
+            { header: '规格来源', getValue: (r: UnmatchedDetailRow) => r.source },
+            { header: '未匹配原因', getValue: (r: UnmatchedDetailRow) => r.reason },
+          ],
+        },
+      ],
+    });
+    toast.success(`已导出 ${summaryRows.length} 种未匹配型材，共 ${totalQty} 支（涉及 ${planCount} 个套裁单）`);
+  };
+
   return (
     <div className="flex flex-col lg:flex-row gap-6 h-[calc(100vh-220px)] min-h-[600px] print:block print:h-auto print:min-h-0 print:m-0 print:p-0">
       
@@ -230,15 +436,29 @@ export const PlanManagement = React.memo(function PlanManagement({ savedPlans, s
             </div>
           </div>
           {savedPlans.length > 0 && (
-            <Button
-              variant="outline"
-              size="sm"
-              className="w-full h-8 text-xs bg-orange-50 border-orange-200 text-orange-700 hover:bg-orange-100 font-medium tracking-wide"
-              onClick={handleBatchImport}
-            >
-              <Play className="h-3 w-3 mr-1.5 fill-current" />
-              一键全部导入未销料单
-            </Button>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="flex-1 h-8 text-xs bg-orange-50 border-orange-200 text-orange-700 hover:bg-orange-100 font-medium tracking-wide"
+                onClick={handleBatchImport}
+              >
+                <Play className="h-3 w-3 mr-1.5 fill-current shrink-0" />
+                一键全部导入未销料单
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="flex-1 h-8 text-xs bg-red-50 border-red-200 text-red-700 hover:bg-red-100 font-medium tracking-wide"
+                onClick={handleExportUnmatched}
+                title={unmatchedExport.detailRows.length > 0
+                  ? `共 ${unmatchedExport.summaryRows.length} 种、${unmatchedExport.totalQty} 支未匹配，涉及 ${unmatchedExport.planCount} 个套裁单`
+                  : '所有套裁单的型材均已匹配'}
+              >
+                <FileDown className="h-3 w-3 mr-1.5 shrink-0" />
+                导出未匹配型材
+              </Button>
+            </div>
           )}
         </CardHeader>
         <CardContent className="p-2 overflow-y-auto grow custom-scrollbar">
