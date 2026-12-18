@@ -1312,6 +1312,9 @@ export async function optimizeCuttingMIP(
   const { kerf, trim: globalTrim } = settings;
   const summaries: ModelColorSummary[] = [];
   const unfulfilled: DemandItem[] = [];
+  // MIP 全局预算：超预算后跳过整数求解、用 LP 取整+残差 FFD 兜底，避免整单超时丢失
+  const mipPhaseStart = Date.now();
+  const mipBudgetMs = Math.max(60, ((settings.timeoutMinutes && settings.timeoutMinutes > 0) ? settings.timeoutMinutes : 10) * 60 - 30) * 1000;
 
   const groups = new Map<string, { d: DemandItem[]; s: StockItem[]; f: FixedLengthPlan | null }>();
   demands.forEach((d) => {
@@ -1447,6 +1450,8 @@ export async function optimizeCuttingMIP(
 
       // 2. Column Generation Loop (Enhanced with Fast Heuristic Pricing, Shared Buffers, GCD Reduction)
       let cgIter = 0;
+      let lastPi: number[] = [];
+      let lastMu: number[] = [];
       let resRelax: any = null;
       let lastObj = Infinity;
       let stableObjRounds = 0;
@@ -1483,7 +1488,7 @@ export async function optimizeCuttingMIP(
         }
 
         try {
-          resRelax = await glpk.solve(lpRelax, { msglev: glpk.GLP_MSG_OFF, presol: true });
+          resRelax = await glpk.solve(lpRelax, { msglev: glpk.GLP_MSG_OFF, presol: true, tmlim: 15 });
         } catch (e) {
           break;
         }
@@ -1510,6 +1515,7 @@ export async function optimizeCuttingMIP(
             mu[k] = resRelax.result.dual[`stock_${k}`] || 0;
           }
         }
+        lastPi = pi; lastMu = mu;
 
         // Phase A: Fast Heuristic Pricing (Greedy Knapsack by Dual Value Density)
         // Solves in microseconds without running heavy DP
@@ -1572,23 +1578,20 @@ export async function optimizeCuttingMIP(
         }
 
         // Phase B: Exact Dynamic Programming Bounded Knapsack (BKP) Pricing Subproblem with Shared Buffers & GCD
-        const hasDecimals = uniqueDemands.some(d => d.length % 1 !== 0) || 
-          binTypes.some(b => b.length % 1 !== 0 || b.trim % 1 !== 0) || 
-          kerf % 1 !== 0;
-        const rawScale = hasDecimals ? 10 : 1;
-
+        // 量化到 1mm 整数：需求重量向上取整、容量向下取整，保证生成模式不超切
+        const itemWeights = uniqueDemands.map(d => Math.max(1, Math.ceil(d.length + kerf - 1e-9)));
         let gcdStep = 1;
-        if (!hasDecimals) {
-          let currGcd = Math.round(uniqueDemands[0].length + kerf);
+        {
+          let currGcd = itemWeights[0];
           for (let i = 1; i < M; i++) {
-            currGcd = computeGcd(currGcd, Math.round(uniqueDemands[i].length + kerf));
+            currGcd = computeGcd(currGcd, itemWeights[i]);
             if (currGcd === 1) break;
           }
           if (currGcd > 1) {
             for (let k = 0; k < binTypes.length; k++) {
               if (k === DUMMY_BIN_IDX) continue;
               const b = binTypes[k];
-              currGcd = computeGcd(currGcd, Math.round(b.length - b.trim * 2 + kerf));
+              currGcd = computeGcd(currGcd, Math.max(1, Math.floor(b.length - b.trim * 2 + kerf + 1e-9)));
               if (currGcd === 1) break;
             }
           }
@@ -1603,7 +1606,7 @@ export async function optimizeCuttingMIP(
             continue;
           }
           const b = binTypes[k];
-          const cap = Math.max(0, Math.floor(((b.length - b.trim * 2 + kerf) * rawScale) / gcdStep));
+          const cap = Math.max(0, Math.floor(Math.floor(b.length - b.trim * 2 + kerf + 1e-9) / gcdStep));
           binEffCaps[k] = cap;
           if (cap > maxEffCap) maxEffCap = cap;
         }
@@ -1619,7 +1622,7 @@ export async function optimizeCuttingMIP(
         for (let i = 0; i < M; i++) {
           const valPerUnit = pi[i];
           if (valPerUnit <= 1e-6) continue;
-          const itemWeight = Math.floor(((uniqueDemands[i].length + kerf) * rawScale) / gcdStep);
+          const itemWeight = Math.ceil(itemWeights[i] / gcdStep);
           if (itemWeight <= 0 || itemWeight > maxEffCap) continue;
 
           // Upper bound: bounded by actual demand quantity and max possible fit in largest bin
@@ -1733,8 +1736,29 @@ export async function optimizeCuttingMIP(
       let resUse = resRelax;
       let isIntegerSolution = false;
 
-      if (resRelax && (resRelax.result.status === glpk.GLP_OPT || resRelax.result.status === glpk.GLP_FEAS)) {
+      const __mipDeadlineExceeded = Date.now() - mipPhaseStart > mipBudgetMs;
+      if (!__mipDeadlineExceeded && resRelax && (resRelax.result.status === glpk.GLP_OPT || resRelax.result.status === glpk.GLP_FEAS)) {
         try {
+          // 变量限制：只保留 LP 解用到的、dummy（保可行）与 reduced cost 最小的模式
+          const MAX_MIP_VARS = 90;
+          let mipPatternIdx: number[] = patterns.map((_, j) => j);
+          if (patterns.length > MAX_MIP_VARS && lastPi.length === M) {
+            const keep = new Set<number>();
+            Object.entries(resRelax.result.vars || {}).forEach(([name, val]) => {
+              if (name.startsWith('y_') && (val as number) > 1e-6) keep.add(parseInt(name.substring(2)));
+            });
+            const scored = patterns.map((pat, j) => {
+              let rc = binTypes[pat.binIdx].cost - (lastMu[pat.binIdx] || 0);
+              for (let i = 0; i < M; i++) if (pat.counts[i] > 0) rc -= pat.counts[i] * (lastPi[i] || 0);
+              return { j, rc };
+            }).sort((a, b) => a.rc - b.rc);
+            for (const { j } of scored) {
+              if (keep.size >= MAX_MIP_VARS) break;
+              keep.add(j);
+            }
+            patterns.forEach((pat, j) => { if (pat.binIdx === DUMMY_BIN_IDX) keep.add(j); });
+            mipPatternIdx = Array.from(keep).sort((a, b) => a - b);
+          }
           const lpInt = {
             name: 'MasterInteger',
             objective: { direction: glpk.GLP_MIN, name: 'cost', vars: [] as any[] },
@@ -1742,14 +1766,14 @@ export async function optimizeCuttingMIP(
             generals: [] as string[]
           };
 
-          for (let j = 0; j < patterns.length; j++) {
+          for (const j of mipPatternIdx) {
             lpInt.objective.vars.push({ name: `y_${j}`, coef: binTypes[patterns[j].binIdx].cost });
             lpInt.generals.push(`y_${j}`);
           }
 
           for (let i = 0; i < M; i++) {
             const vars = [];
-            for (let j = 0; j < patterns.length; j++) {
+            for (const j of mipPatternIdx) {
               if (patterns[j].counts[i] > 0) vars.push({ name: `y_${j}`, coef: patterns[j].counts[i] });
             }
             lpInt.subjectTo.push({ name: `dem_${i}`, vars, bnds: { type: glpk.GLP_LO, lb: uniqueDemands[i].qty, ub: 0 } });
@@ -1758,14 +1782,14 @@ export async function optimizeCuttingMIP(
           for (let k = 0; k < binTypes.length; k++) {
             if (!binTypes[k].isFixed) {
               const vars = [];
-              for (let j = 0; j < patterns.length; j++) {
+              for (const j of mipPatternIdx) {
                 if (patterns[j].binIdx === k) vars.push({ name: `y_${j}`, coef: 1 });
               }
               lpInt.subjectTo.push({ name: `stock_${k}`, vars, bnds: { type: glpk.GLP_UP, lb: 0, ub: binTypes[k].quantity } });
             }
           }
 
-          const resInt = await glpk.solve(lpInt, { msglev: glpk.GLP_MSG_OFF, presol: true, tmlim: 3000, mipgap: 0.005 });
+          const resInt = await glpk.solve(lpInt, { msglev: glpk.GLP_MSG_OFF, presol: true, tmlim: 2, mipgap: 0.01 });
           if (resInt && (resInt.result.status === glpk.GLP_OPT || resInt.result.status === glpk.GLP_FEAS)) {
             resUse = resInt;
             isIntegerSolution = true;
