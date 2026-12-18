@@ -23,7 +23,7 @@ interface AIAdvisorProps {
   latestSuggestion: AISuggestion | null;
   setLatestSuggestion: React.Dispatch<React.SetStateAction<AISuggestion | null>>;
   aiSettings: AISettings;
-  currentSettings: { kerf: number, trim: number, algorithm: 'FFD' | 'CG', prioritizeStock?: boolean };
+  currentSettings: { kerf: number, trim: number, algorithm: 'FFD' | 'CG' | 'HYBRID', prioritizeStock?: boolean };
   fixedPlans: Record<string, FixedLengthPlan>;
   onApplySuggestions?: (plans: Record<string, FixedLengthPlan> | null, settings: Partial<Settings> | null) => void;
 }

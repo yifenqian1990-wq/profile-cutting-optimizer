@@ -7,7 +7,7 @@ export interface AISuggestion {
   recommendedSettings?: {
     kerf?: number;
     trim?: number;
-    algorithm?: 'FFD' | 'CG';
+    algorithm?: 'FFD' | 'CG' | 'HYBRID';
   };
   estimatedEfficiency?: string; // Estimated optimization rate, e.g. "98.5%"
 }

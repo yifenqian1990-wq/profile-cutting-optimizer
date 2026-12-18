@@ -90,20 +90,22 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                 <span className="text-xs text-black/40">选择用于计算排料套裁的算法引擎</span>
               </div>
               <Select 
-                value={settings.algorithm || 'CG'} 
+                value={settings.algorithm || 'HYBRID'} 
                 onValueChange={(val) => updateSetting('algorithm', val)}
               >
                 <SelectTrigger id="algorithm" className="h-10 border-black/10 focus:border-orange-500">
                   <SelectValue placeholder="选择算法" />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="HYBRID">混合模式 (FFD种子 + CG优化 + 择优 - 推荐)</SelectItem>
                   <SelectItem value="FFD">快速贪心算法 (FFD)</SelectItem>
-                  <SelectItem value="CG">列生成整数规划算法 (CG/MIP - 推荐，省料)</SelectItem>
+                  <SelectItem value="CG">列生成整数规划算法 (CG/MIP)</SelectItem>
                 </SelectContent>
               </Select>
               <p className="text-[10px] text-black/40 leading-relaxed">
+                <strong>混合模式（推荐）：</strong>先用 FFD 快速排料并把其模式作为种子注入 CG 模式池，再用 CG 全局优化，最后自动选更省料的结果，保证不比 FFD 差。<br />
                 <strong>快速贪心算法 (FFD)：</strong>一根一根材料拼凑，计算极快。但在大料与极其零碎的小料混合时，容易提前耗尽零碎小料导致后续大料产生严重的“贪心浪费”。<br />
-                <strong>列生成整数规划算法 (CG/MIP)：</strong>进行全局多方案数学规划（推荐）。通过列生成算法配合混合整数线性规划，全局寻找总原材料用量最省的套裁方案，能彻底避免上述废料陷阱。
+                <strong>列生成整数规划算法 (CG/MIP)：</strong>进行全局多方案数学规划。通过列生成算法配合混合整数线性规划，全局寻找总原材料用量最省的套裁方案，能彻底避免上述废料陷阱。
               </p>
             </div>
 

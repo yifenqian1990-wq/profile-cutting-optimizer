@@ -68,7 +68,16 @@ export interface FixedLengthPlan {
   isPinned?: boolean;
 }
 
-export type AlgorithmType = 'FFD' | 'CG';
+export type AlgorithmType = 'FFD' | 'CG' | 'HYBRID';
+
+export interface SeedPattern {
+  model: string;
+  color: string;
+  originalLength: number;
+  isFixed: boolean;
+  orderNumber?: string;
+  cuts: { length: number; count: number }[];
+}
 
 export type AIProvider = 'Gemini' | 'OpenAI' | 'Custom';
 
@@ -436,9 +445,35 @@ export async function optimizeCutting(
            let res: OptimizationSummary;
            const subProg = prog ? (p: number) => prog((i / orders.length) * 100 + (p / orders.length)) : undefined;
            if (sets.algorithm === 'FFD') {
-              res = await optimizeCuttingFFD(ordDemands, currentStocks, plans, sets, subProg);
+              res = await optimizeCuttingFFD(ordDemands, currentStocks.map(s => ({ ...s })), plans, sets, subProg);
+           } else if (sets.algorithm === 'HYBRID') {
+              // 混合模式：先跑 FFD，把其模式作为种子注入 CG 模式池，再跑 CG，最后择优
+              const ffdRes = await optimizeCuttingFFD(ordDemands, currentStocks.map(s => ({ ...s })), plans, sets,
+                 subProg ? (p: number) => subProg(p * 0.15) : undefined);
+              const seeds: SeedPattern[] = [];
+              ffdRes.summaries.forEach(s => s.patterns.forEach(p => {
+                 if (p.count > 0 && !p.isSubstitution && !p.isColorSubstitution) {
+                    seeds.push({ model: s.model, color: s.color, originalLength: p.originalLength,
+                       isFixed: p.isFixed, orderNumber: p.orderNumber,
+                       cuts: p.cuts.map(c => ({ length: c.length, count: c.count })) });
+                 }
+              }));
+              const cgRes = await optimizeCuttingMIP(ordDemands, currentStocks.map(s => ({ ...s })), plans, sets, purchases,
+                 subProg ? (p: number) => subProg(15 + p * 0.85) : undefined, seeds);
+              const score = (r: OptimizationSummary) => ({
+                 unfulfilled: r.unfulfilled.reduce((a, u) => a + u.quantity, 0),
+                 stockUsed: r.totalStockUsed,
+                 fixedBars: r.summaries.reduce((a, s) => a + s.patterns.filter(p => p.isFixed).reduce((x, p) => x + p.count, 0), 0),
+                 bars: r.summaries.reduce((a, s) => a + s.patterns.reduce((x, p) => x + p.count, 0), 0),
+              });
+              const fs = score(ffdRes), cs = score(cgRes);
+              const cgBetter = cs.unfulfilled < fs.unfulfilled ||
+                 (cs.unfulfilled === fs.unfulfilled && (cs.stockUsed < fs.stockUsed - 1e-6 ||
+                  (Math.abs(cs.stockUsed - fs.stockUsed) <= 1e-6 && (cs.fixedBars < fs.fixedBars ||
+                   (cs.fixedBars === fs.fixedBars && cs.bars < fs.bars)))));
+              res = cgBetter ? cgRes : ffdRes;
            } else {
-              res = await optimizeCuttingMIP(ordDemands, currentStocks, plans, sets, purchases, subProg);
+              res = await optimizeCuttingMIP(ordDemands, currentStocks.map(s => ({ ...s })), plans, sets, purchases, subProg);
            }
            
            res.summaries.forEach(s => {
@@ -472,7 +507,9 @@ export async function optimizeCutting(
        }
 
        const totalStockUsed = combinedSummaries.reduce((sum, s) => sum + s.patterns.reduce((pSum, p) => pSum + p.originalLength * p.count, 0), 0);
-       const totalDemandFulfilled = combinedSummaries.reduce((sum, s) => sum + s.patterns.reduce((pSum, p) => pSum + p.cuts.reduce((cSum, c) => cSum + c.length * c.count, 0) * p.count, 0), 0);
+       const demandTotalLength = dems.reduce((sum, d) => sum + d.length * d.quantity, 0);
+       const totalDemandFulfilled = Math.min(demandTotalLength,
+          combinedSummaries.reduce((sum, s) => sum + s.patterns.reduce((pSum, p) => pSum + p.cuts.reduce((cSum, c) => cSum + c.length * c.count, 0) * p.count, 0), 0));
        const totalWaste = combinedSummaries.reduce((sum, s) => sum + s.totalWaste, 0);
        const averageEfficiency = totalStockUsed > 0 ? (totalDemandFulfilled / totalStockUsed) * 100 : 0;
        
@@ -1306,7 +1343,8 @@ export async function optimizeCuttingMIP(
   fixedPlans: Record<string, FixedLengthPlan>,
   settings: Settings,
   purchases: PurchaseItem[] = [],
-  onProgress?: ProgressCallback
+  onProgress?: ProgressCallback,
+  seedPatterns: SeedPattern[] = []
 ): Promise<OptimizationSummary> {
   const glpk = await getGLPK();
   const { kerf, trim: globalTrim } = settings;
@@ -1442,6 +1480,32 @@ export async function optimizeCuttingMIP(
         }
       }
 
+      // FFD 种子模式注入（混合模式）：把 FFD 的实际排料模式放进初始模式池
+      if (seedPatterns.length > 0) {
+        const lenToIdx = new Map(uniqueDemands.map((d, idx) => [d.length, idx]));
+        for (const seed of seedPatterns) {
+          if (seed.model !== model || seed.color !== color) continue;
+          const counts = new Array(M).fill(0);
+          let valid = seed.cuts.length > 0;
+          for (const c of seed.cuts) {
+            const idx = lenToIdx.get(c.length);
+            if (idx === undefined || c.count <= 0) { valid = false; break; }
+            counts[idx] += c.count;
+          }
+          if (!valid) continue;
+          for (let k = 0; k < binTypes.length; k++) {
+            if (k === DUMMY_BIN_IDX) continue;
+            const bin = binTypes[k];
+            if (bin.length !== seed.originalLength || bin.isFixed !== seed.isFixed) continue;
+            if (!seed.isFixed && seed.orderNumber && bin.orderNumber && bin.orderNumber !== seed.orderNumber) continue;
+            const usedCap = counts.reduce((a, c, idx) => a + c * (uniqueDemands[idx].length + kerf), 0);
+            if (usedCap > bin.length - bin.trim * 2 + kerf + 1e-6) continue;
+            const exists = patterns.some(p => p.binIdx === k && p.counts.every((c, idx) => c === counts[idx]));
+            if (!exists) patterns.push({ counts: [...counts], binIdx: k });
+          }
+        }
+      }
+
       for (let i = 0; i < M; i++) {
         const counts = new Array(M).fill(0);
         counts[i] = 1;
@@ -1572,10 +1636,8 @@ export async function optimizeCuttingMIP(
         }
 
         // If Fast Heuristic found negative reduced cost columns, skip DP this iteration!
-        if (heuristicAddedCount > 0) {
-          if (cgIter % 5 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-          continue;
-        }
+        // 精确 DP 定价每轮都跑：启发式列质量平庸，不能短路 DP（实测模式池质量差是 CG 输给 FFD 的主因）
+        if (cgIter % 5 === 0) await new Promise(resolve => setTimeout(resolve, 0));
 
         // Phase B: Exact Dynamic Programming Bounded Knapsack (BKP) Pricing Subproblem with Shared Buffers & GCD
         // 量化到 1mm 整数：需求重量向上取整、容量向下取整，保证生成模式不超切

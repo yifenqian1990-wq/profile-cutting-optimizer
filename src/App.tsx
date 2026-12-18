@@ -127,7 +127,7 @@ export default function App() {
     kerf: 5,
     trim: 10,
     timeoutMinutes: 10,
-    algorithm: 'CG',
+    algorithm: 'HYBRID',
     prioritizeStock: true,
     strictOrderPriority: false,
     autoAdjustFixedLength: false,
@@ -1831,6 +1831,7 @@ export default function App() {
       setStocks([]);
       setFixedPlans({});
       setResults(null);
+      setSettings(prev => ({ ...prev, algorithm: 'HYBRID' }));
       setOptRev(0);
       setSavedOptRev(0);
       setCurrentOptimizationName("");
@@ -3041,7 +3042,7 @@ export default function App() {
                   currentSettings={{
                     kerf: settings.kerf,
                     trim: settings.trim,
-                    algorithm: settings.algorithm as 'FFD' | 'CG',
+                    algorithm: settings.algorithm as 'FFD' | 'CG' | 'HYBRID',
                     prioritizeStock: settings.prioritizeStock
                   }}
                   fixedPlans={fixedPlans}
