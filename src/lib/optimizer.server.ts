@@ -103,6 +103,8 @@ export interface Settings {
   quoteMode?: 'batch' | 'centralized';
   quoteOrderPriority?: string[];
   quoteOrderIgnored?: string[];
+  quoteOrderMode?: 'sequence' | 'priority';
+  quoteOrderPriorities?: Record<string, number>;
   strictOrderPriority?: boolean;
   autoAdjustFixedLength?: boolean;
   autoAdjustMode?: 'efficiency' | 'smallMaterial';
@@ -906,6 +908,10 @@ export async function optimizeCuttingFFD(
     const isStrict = Boolean(settings.strictOrderPriority && settings.prioritizeStock);
 
     const getStockOrderRank = (orderNumber?: string) => {
+      if (settings.quoteOrderMode === 'priority') {
+        const v = settings.quoteOrderPriorities?.[orderNumber || ''];
+        return (typeof v === 'number' && Number.isFinite(v)) ? v : 9999;
+      }
       const idx = pp.indexOf(orderNumber || '');
       return idx === -1 ? pp.length : idx;
     };
@@ -926,11 +932,9 @@ export async function optimizeCuttingFFD(
       if (subScoreA !== subScoreB) {
         return subScoreA - subScoreB;
       }
-      if (isBatchQuote) {
-         const idxA = pp.indexOf(a.orderNumber || '');
-         const idxB = pp.indexOf(b.orderNumber || '');
-         const effA = idxA === -1 ? 99999 : idxA;
-         const effB = idxB === -1 ? 99999 : idxB;
+      if (isBatchQuote && isStrict) {
+         const effA = getStockOrderRank(a.orderNumber);
+         const effB = getStockOrderRank(b.orderNumber);
          if (effA !== effB) return effA - effB;
       }
       return b.length - a.length;
@@ -1101,10 +1105,7 @@ export async function optimizeCuttingFFD(
           } else {
             adjustedEfficiency += 1000;
           }
-          if (!isStrict) {
-            // When not strictly following order, allow lower priority orders with higher efficiency to be picked
-            adjustedEfficiency -= cand.orderRank * 0.05;
-          }
+          // 非严格模式不按顺序/优先级消耗，只看套裁率
         }
 
         if (adjustedEfficiency > highestOverallEfficiency || 
@@ -1940,19 +1941,34 @@ export async function optimizeCuttingMIP(
     let currentDemands = group.d.map(d => ({ ...d }));
     const groupAllPatterns: CuttingPattern[] = [];
 
+    const getOrderRank = (orderNumber?: string) => {
+      if (settings.quoteOrderMode === 'priority') {
+        const v = settings.quoteOrderPriorities?.[orderNumber || ''];
+        return (typeof v === 'number' && Number.isFinite(v)) ? v : 9999;
+      }
+      const idx = pp.indexOf(orderNumber || '');
+      return idx === -1 ? pp.length : idx;
+    };
+
     if (isStrict && group.s.length > 0) {
-      // Sort distinct stock orders strictly by quoteOrderPriority
+      // 严格模式按档位消耗：按顺序模式每单一个档位；按优先级模式相同优先级同档混合套裁，
+      // 高优先级档位全部消耗完（或剩余需求用不上）后才进入低优先级档位
       const distinctStockOrders = Array.from(new Set(group.s.map(s => s.orderNumber || ''))).sort((a, b) => {
-        const idxA = pp.indexOf(a);
-        const idxB = pp.indexOf(b);
-        const rankA = idxA === -1 ? pp.length : idxA;
-        const rankB = idxB === -1 ? pp.length : idxB;
+        const rankA = getOrderRank(a);
+        const rankB = getOrderRank(b);
         if (rankA !== rankB) return rankA - rankB;
         return a.localeCompare(b);
       });
-
+      const tiers: string[][] = [];
       for (const ord of distinctStockOrders) {
-        const ordStocks = group.s.filter(s => (s.orderNumber || '') === ord && s.quantity > 0);
+        const rank = getOrderRank(ord);
+        const last = tiers[tiers.length - 1];
+        if (last && getOrderRank(last[0]) === rank) last.push(ord);
+        else tiers.push([ord]);
+      }
+
+      for (const tierOrders of tiers) {
+        const ordStocks = group.s.filter(s => tierOrders.includes(s.orderNumber || '') && s.quantity > 0);
         if (ordStocks.length === 0) continue;
         const activeDemands = currentDemands.filter(d => d.quantity > 0);
         if (activeDemands.length === 0) break;
@@ -1990,7 +2006,7 @@ export async function optimizeCuttingMIP(
 
         // Deduct used stock from group.s
         passResult.patterns.forEach(p => {
-          const st = group.s.find(s => (s.orderNumber || '') === ord && s.length === p.originalLength && s.quantity > 0);
+          const st = group.s.find(s => (s.orderNumber || '') === (p.orderNumber || '') && s.length === p.originalLength && s.quantity > 0);
           if (st) st.quantity = Math.max(0, st.quantity - p.count);
         });
       }
@@ -2032,14 +2048,8 @@ export async function optimizeCuttingMIP(
 
       const binTypes: MipBinItem[] = [];
       stockGroups.forEach((data) => {
-        let cost = settings.prioritizeStock ? data.len * 0.001 : data.len;
-        const idx = pp.indexOf(data.orderNumber || '');
-        const eff = idx === -1 ? pp.length : idx;
-        if (settings.prioritizeStock) {
-          cost += eff * 10.0;
-        } else {
-          cost += eff * 10000.0;
-        }
+        // 非严格模式不按顺序/优先级消耗，成本不含订单档位
+        const cost = settings.prioritizeStock ? data.len * 0.001 : data.len;
         binTypes.push({
           length: data.len,
           quantity: data.qty,

@@ -129,7 +129,7 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                     <div className="flex items-center justify-between">
                       <div>
                         <Label className="text-sm font-medium">库存套裁优先消耗顺序</Label>
-                        <p className="text-xs text-black/40 mt-1">按此顺序依次在采购单上进行库存套裁消耗。</p>
+                        <p className="text-xs text-black/40 mt-1">{settings.quoteOrderMode === 'priority' ? '给选中的料单填优先级数字，数字越小越优先；相同优先级的料单混合套裁。' : '按此顺序依次在采购单上进行库存套裁消耗。'}</p>
                       </div>
                       <Button 
                         variant="outline" 
@@ -148,18 +148,55 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                       </Button>
                     </div>
 
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button variant={settings.quoteOrderMode !== 'priority' ? 'default' : 'outline'} size="sm" className="h-8"
+                        onClick={() => updateSetting('quoteOrderMode', 'sequence')}>按顺序消耗</Button>
+                      <Button variant={settings.quoteOrderMode === 'priority' ? 'default' : 'outline'} size="sm" className="h-8"
+                        onClick={() => {
+                          const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
+                          const priorityList = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0
+                            ? [...settings.quoteOrderPriority, ...availableOrders.filter(o => !settings.quoteOrderPriority!.includes(o))]
+                            : availableOrders;
+                          const priorities = { ...(settings.quoteOrderPriorities || {}) };
+                          priorityList.forEach((o, i) => { if (typeof priorities[o] !== 'number') priorities[o] = i + 1; });
+                          updateSetting('quoteOrderPriorities', priorities);
+                          updateSetting('quoteOrderMode', 'priority');
+                        }}>按优先级消耗</Button>
+                      <span className="mx-1 text-black/20">|</span>
+                      <Button variant="outline" size="sm" className="h-8"
+                        onClick={() => updateSetting('quoteOrderIgnored', [])}>全部选择</Button>
+                      <Button variant="outline" size="sm" className="h-8"
+                        onClick={() => {
+                          const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
+                          const displayed = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0
+                            ? [...settings.quoteOrderPriority, ...availableOrders.filter(o => !settings.quoteOrderPriority!.includes(o))]
+                            : availableOrders;
+                          updateSetting('quoteOrderIgnored', Array.from(new Set(displayed)));
+                        }}>全部取消</Button>
+                      <Button variant="outline" size="sm" className="h-8"
+                        onClick={() => {
+                          const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
+                          const displayed = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0
+                            ? [...settings.quoteOrderPriority, ...availableOrders.filter(o => !settings.quoteOrderPriority!.includes(o))]
+                            : availableOrders;
+                          const offcut = displayed.filter(o => /余料|料头/.test(String(o)));
+                          updateSetting('quoteOrderIgnored', Array.from(new Set([...(settings.quoteOrderIgnored || []), ...offcut])));
+                        }}>忽略料头利用</Button>
+                    </div>
                     <div className="flex items-center justify-between p-3 rounded-lg border border-black/10 bg-slate-50/80">
                       <div className="space-y-0.5 pr-3">
                         <div className="flex items-center gap-2">
                           <Label htmlFor="strict-order-switch" className="text-sm font-semibold cursor-pointer">
-                            严格按顺序
+                            {settings.quoteOrderMode === 'priority' ? '严格按优先级' : '严格按顺序'}
                           </Label>
                           <span className={`text-[11px] px-1.5 py-0.5 rounded font-medium ${settings.strictOrderPriority ? 'bg-orange-100 text-orange-700' : 'bg-slate-200 text-slate-600'}`}>
                             {settings.strictOrderPriority ? '严格优先' : '兼顾套裁率'}
                           </span>
                         </div>
                         <p className="text-xs text-black/55 leading-relaxed">
-                          开启后，排在前面的库存订单必须优先消耗完毕（即使套裁率较低也必须全部用完才能继续下一个库存订单）；关闭后，在套裁率不错的情况下可选用优先级稍后的订单。
+                          {settings.quoteOrderMode === 'priority'
+                            ? '开启后，高优先级的料单必须先全部消耗完才能利用低优先级的料单，相同优先级的料单混合套裁；关闭后不按优先级套裁，只看套裁率。'
+                            : '开启后，排在前面的库存订单必须优先消耗完毕（即使套裁率较低也必须全部用完才能继续下一个库存订单）；关闭后不按顺序套裁，只看套裁率。'}
                         </p>
                       </div>
                       <Switch 
@@ -194,6 +231,16 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                                 }}
                               />
                               <span className={isIgnored ? "line-through text-black/40" : ""}>{idx + 1}. {order}</span>
+                              {settings.quoteOrderMode === 'priority' && !isIgnored && (
+                                <span className="flex items-center gap-1 text-xs text-black/50">优先级
+                                  <Input type="number" min={1} className="h-7 w-16 px-1 text-center"
+                                    value={settings.quoteOrderPriorities?.[order] ?? (idx + 1)}
+                                    onChange={(e) => {
+                                      const v = parseInt(e.target.value, 10);
+                                      updateSetting('quoteOrderPriorities', { ...(settings.quoteOrderPriorities || {}), [order]: Number.isFinite(v) && v > 0 ? v : 1 });
+                                    }} />
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-0.5">
                               <Button 
