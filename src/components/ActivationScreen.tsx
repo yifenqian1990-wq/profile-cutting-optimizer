@@ -65,9 +65,11 @@ export function ActivationScreen({ onActivated }: { onActivated: () => void }) {
           // Device is in the database! Automatically allow entry.
           setTrialInfo({ trial: data.trial, expireDate: data.expireDate });
           setIsActivated(true);
-          setTimeout(() => {
-            onActivated();
-          }, 800);
+          if (!data.trial) {
+            setTimeout(() => {
+              onActivated();
+            }, 800);
+          }
         } else {
           // Not found in DB, show the "Access Denied" screen
           setAuthError(data.message || '该设备尚未在系统中授权');
@@ -136,8 +138,13 @@ export function ActivationScreen({ onActivated }: { onActivated: () => void }) {
           <div className="w-16 h-16 bg-emerald-50 text-emerald-600 rounded-full flex items-center justify-center shadow-inner">
             <CheckCircle2 className="w-9 h-9" />
           </div>
-          <h2 className="text-2xl font-bold text-slate-800 tracking-tight">授权验证通过</h2>
-          <p className="text-slate-500 text-sm font-medium">{trialInfo.trial ? `免费试用中，试用到期日 ${trialInfo.expireDate || '' }，正在进入系统...` : '设备已获得正式授权，正在进入系统...'}</p>
+          <h2 className="text-2xl font-bold text-slate-800 tracking-tight">{trialInfo.trial ? '免费试用已开通' : '授权验证通过'}</h2>
+          <p className="text-slate-500 text-sm font-medium">{trialInfo.trial ? `本设备可免费试用 30 天，试用到期日 ${trialInfo.expireDate || ''}。到期后需联系管理员授权。` : '设备已获得正式授权，正在进入系统...'}</p>
+          {trialInfo.trial && (
+            <Button className="w-full bg-orange-600 hover:bg-orange-700 text-white" onClick={onActivated}>
+              开始免费试用
+            </Button>
+          )}
         </motion.div>
       </div>
     );
