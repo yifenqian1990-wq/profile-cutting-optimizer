@@ -310,6 +310,20 @@ export function ProfileSalesDialogs({
                     </button>
                   </>
                 )}
+                <span className="text-black/10 text-xs">|</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSortPriorityDialogData({
+                      ...sortPriorityDialogData,
+                      checked: sortPriorityDialogData.checked.filter(c => !/余料|料头/.test(String(c)))
+                    });
+                  }}
+                  title="取消勾选所有料头/余料单号，销料时不扣减料头"
+                  className="text-xs text-orange-600 hover:text-orange-700 font-medium cursor-pointer"
+                >
+                  忽略料头利用
+                </button>
               </div>
               <div className="text-xs text-black/40">
                 已勾选 {sortPriorityDialogData.checked.length} / {sortPriorityDialogData.priority.length} 个单号
