@@ -46,83 +46,94 @@ const tasks = new Map<string, {
 
 // API Routes
 
-// Authentication endpoint for transparent device check
-app.post('/api/auth/verify', (req, res) => {
-  const { deviceId } = req.body;
-  
-  if (!deviceId) {
-    return res.status(400).json({ success: false, message: '机器码缺失' });
-  }
+// ---- 授权验证：30 天免费试用 + IP 豁免 ----
+// 豁免：两个 VPS 的公网 IP、本地回环与局域网地址段（家里本地网络/本地部署）
+const EXEMPT_IPS = new Set(['113.20.8.186', '192.227.141.11']);
+const TRIAL_DAYS = 30;
 
+function getClientIp(req: any): string {
+  const xff = req.headers['x-forwarded-for'];
+  const raw = (Array.isArray(xff) ? xff[0] : xff) || req.socket?.remoteAddress || '';
+  return String(raw).split(',')[0].trim().replace(/^::ffff:/, '');
+}
+
+function isExemptIp(ip: string): boolean {
+  if (!ip) return false;
+  if (EXEMPT_IPS.has(ip)) return true;
+  if (ip === '::1' || ip.startsWith('127.')) return true;
+  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+function licenseDbPath(): string {
+  const dbDir = path.join(process.cwd(), 'database');
+  if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
+  return path.join(dbDir, 'licenses.json');
+}
+
+function loadLicenses(): Record<string, any> {
+  const dbPath = licenseDbPath();
+  if (!fs.existsSync(dbPath)) return {};
+  const content = fs.readFileSync(dbPath, 'utf-8');
+  return content.trim() ? JSON.parse(content) : {};
+}
+
+function saveLicenses(licenses: Record<string, any>) {
+  fs.writeFileSync(licenseDbPath(), JSON.stringify(licenses, null, 2));
+}
+
+function licenseExpired(info: any): boolean {
+  if (!info || typeof info !== 'object' || !info.expireDate) return false;
+  const parts = String(info.expireDate).split('-');
+  if (parts.length !== 3) return false;
+  const exp = new Date(`${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}T23:59:59.999`);
+  return !isNaN(exp.getTime()) && new Date() > exp;
+}
+
+// 返回 null 表示放行；返回字符串为拒绝原因。新设备自动登记 30 天免费试用。
+function checkAccess(req: any, deviceId: string): { ok: boolean; message?: string; trial?: boolean; expireDate?: string; exempt?: boolean } {
+  if (isExemptIp(getClientIp(req))) return { ok: true, exempt: true };
+  if (!deviceId) return { ok: false, message: '机器码缺失' };
+  let licenses: Record<string, any>;
   try {
-    const dbDir = path.join(process.cwd(), 'database');
-    const dbPath = path.join(dbDir, 'licenses.json');
-    
-    // Ensure directory exists
-    if (!fs.existsSync(dbDir)) {
-      fs.mkdirSync(dbDir, { recursive: true });
-    }
-    
-    // Ensure file exists, create with dummy example if not
-    if (!fs.existsSync(dbPath)) {
-      const defaultExample = {
-        "EXAMPLE-DEV": {
-          "remark": "张三的电脑",
-          "expireDate": "2099-12-31"
-        }
-      };
-      fs.writeFileSync(dbPath, JSON.stringify(defaultExample, null, 2));
-    }
-    
-    const dbContent = fs.readFileSync(dbPath, 'utf-8');
-    
-    let licenses = {};
-    try {
-      if (dbContent.trim()) {
-        licenses = JSON.parse(dbContent);
-      }
-    } catch (parseErr) {
-       console.error("JSON Parse Error on licenses.json:", parseErr);
-       return res.status(500).json({ success: false, message: '后端数据库 JSON 格式错误，请检查 licenses.json 的标点和括号是否成对出现。' });
-    }
+    licenses = loadLicenses();
+  } catch {
+    return { ok: false, message: '后端数据库 JSON 格式错误，请检查 licenses.json 的标点和括号是否成对出现。' };
+  }
+  const info = licenses[deviceId];
+  if (info === undefined) {
+    const exp = new Date(Date.now() + TRIAL_DAYS * 24 * 3600 * 1000);
+    const expireDate = exp.toISOString().slice(0, 10);
+    licenses[deviceId] = { remark: '免费试用', trial: true, startDate: new Date().toISOString().slice(0, 10), expireDate };
+    try { saveLicenses(licenses); } catch (e) { console.error('试用登记写入失败', e); }
+    return { ok: true, trial: true, expireDate };
+  }
+  if (licenseExpired(info)) {
+    return { ok: false, message: info.trial
+      ? `免费试用已于 ${info.expireDate} 到期，请联系管理员授权。`
+      : `设备授权已于 ${info.expireDate} 到期。` };
+  }
+  return { ok: true, trial: !!info.trial, expireDate: info.expireDate };
+}
 
-    const licenseInfo = licenses[deviceId];
-    
-    // Check if deviceId simply exists in the database
-    if (licenseInfo !== undefined) {
-      // Validate expiration date if present
-      if (typeof licenseInfo === 'object' && licenseInfo !== null && licenseInfo.expireDate) {
-        let expDateStr = licenseInfo.expireDate;
-        
-        // Handle potentially missing leading zeros (e.g., 2026-4-21 -> 2026-04-21)
-        const parts = expDateStr.split('-');
-        if (parts.length === 3) {
-          const year = parts[0];
-          const month = parts[1].padStart(2, '0');
-          const day = parts[2].padStart(2, '0');
-          expDateStr = `${year}-${month}-${day}`;
-        }
-        
-        // Construct date and set to very end of that day (local server time)
-        const expDate = new Date(expDateStr + 'T23:59:59.999'); 
-        
-        // If the date string is malformed or invalid
-        if (!isNaN(expDate.getTime()) && new Date() > expDate) {
-          return res.json({ success: false, message: `设备授权已于 ${licenseInfo.expireDate} 到期。` });
-        }
-      }
-      res.json({ success: true, license: licenseInfo });
-    } else {
-      res.json({ success: false, message: `设备 ${deviceId} 未授权，请联系管理员。` });
-    }
-  } catch (err) {
-    console.error("Auth DB Error:", err);
-    res.status(500).json({ success: false, error: '验证服务器故障' });
+app.post('/api/auth/verify', (req, res) => {
+  const { deviceId } = req.body || {};
+  const r = checkAccess(req, deviceId || '');
+  if (r.ok) {
+    res.json({ success: true, trial: !!r.trial, exempt: !!r.exempt, expireDate: r.expireDate });
+  } else {
+    res.json({ success: false, message: r.message });
   }
 });
 
 app.post('/api/optimize', async (req, res) => {
   const { demands, stocks, fixedPlans, settings, purchases = [] } = req.body;
+  const access = checkAccess(req, (req.headers['x-device-id'] as string) || req.body.deviceId || '');
+  if (!access.ok) {
+    return res.status(403).json({ success: false, message: access.message || '未授权' });
+  }
   const taskId = uuidv4();
   
   console.log(`[Optimizer] Starting task ${taskId} (Worker Mode)`);

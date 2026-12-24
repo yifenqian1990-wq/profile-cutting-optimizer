@@ -20,6 +20,7 @@ export function ActivationScreen({ onActivated }: { onActivated: () => void }) {
   const [isActivated, setIsActivated] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [authError, setAuthError] = useState('');
+  const [trialInfo, setTrialInfo] = useState<{trial?: boolean; expireDate?: string}>({});
   
   // Custom dialog for entering backup or test device ID (avoids iframe-blocked window.prompt)
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -62,6 +63,7 @@ export function ActivationScreen({ onActivated }: { onActivated: () => void }) {
         
         if (data.success) {
           // Device is in the database! Automatically allow entry.
+          setTrialInfo({ trial: data.trial, expireDate: data.expireDate });
           setIsActivated(true);
           setTimeout(() => {
             onActivated();
@@ -135,7 +137,7 @@ export function ActivationScreen({ onActivated }: { onActivated: () => void }) {
             <CheckCircle2 className="w-9 h-9" />
           </div>
           <h2 className="text-2xl font-bold text-slate-800 tracking-tight">授权验证通过</h2>
-          <p className="text-slate-500 text-sm font-medium">设备已获得正式授权，正在进入系统...</p>
+          <p className="text-slate-500 text-sm font-medium">{trialInfo.trial ? `免费试用中，试用到期日 ${trialInfo.expireDate || '' }，正在进入系统...` : '设备已获得正式授权，正在进入系统...'}</p>
         </motion.div>
       </div>
     );

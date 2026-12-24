@@ -92,7 +92,7 @@ const reportClientLog = (level: 'info' | 'warn' | 'error', type: string, message
 };
 
 export default function App() {
-  const [isAuthorized, setIsAuthorized] = useState<boolean>(true);
+  const [isAuthorized, setIsAuthorized] = useState<boolean>(false);
   const [showHelp, setShowHelp] = useState<boolean>(false);
   const handleActivated = useCallback(() => {
     setIsAuthorized(true);
@@ -415,7 +415,7 @@ export default function App() {
     try {
       const response = await fetch('/api/optimize', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-device-id': localStorage.getItem('wire-optimizer-device-id') || '' },
         body: JSON.stringify({ demands, stocks, fixedPlans: currentFixedPlans, settings, purchases })
       });
       

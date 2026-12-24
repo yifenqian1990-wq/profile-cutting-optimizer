@@ -1,20 +1,27 @@
-import React, { useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { X, BookOpen } from "lucide-react";
-import { HELP_HTML } from "./helpContent";
 
-// 使用帮助：全屏阅读层，左侧目录（窄屏隐藏），右侧正文
+// 使用帮助：全屏阅读层，左侧目录（窄屏隐藏），右侧正文。
+// 帮助内容（含内嵌截图）懒加载，点开时才下载，不拖慢软件首屏。
 export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const bodyRef = useRef<HTMLDivElement>(null);
+  const [html, setHtml] = useState<string>("");
+
+  useEffect(() => {
+    if (open && !html) {
+      import("./helpContent").then((m) => setHtml(m.HELP_HTML));
+    }
+  }, [open, html]);
 
   const toc = useMemo(() => {
     const items: { id: string; text: string; level: number }[] = [];
     const re = /<h([23]) id="([^"]+)">([^<]+)<\/h[23]>/g;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(HELP_HTML)) !== null) {
+    while ((m = re.exec(html)) !== null) {
       items.push({ level: Number(m[1]), id: m[2], text: m[3] });
     }
     return items;
-  }, []);
+  }, [html]);
 
   if (!open) return null;
 
@@ -69,7 +76,11 @@ export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => vo
               .help-body hr{border:none;border-top:1px solid #e7e5e4;margin:2em 0}
               .help-body a{color:#c2410c}
             `}</style>
-            <div className="help-body" dangerouslySetInnerHTML={{ __html: HELP_HTML }} />
+            {html ? (
+              <div className="help-body" dangerouslySetInnerHTML={{ __html: html }} />
+            ) : (
+              <p className="text-black/50 text-sm">帮助内容加载中…</p>
+            )}
           </div>
         </div>
       </div>
