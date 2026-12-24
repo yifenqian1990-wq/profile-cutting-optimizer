@@ -150,8 +150,10 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
 
                     <div className="flex flex-wrap items-center gap-2">
                       <Button variant={settings.quoteOrderMode !== 'priority' ? 'default' : 'outline'} size="sm" className="h-8"
+                        disabled={!settings.strictOrderPriority}
                         onClick={() => updateSetting('quoteOrderMode', 'sequence')}>按顺序消耗</Button>
                       <Button variant={settings.quoteOrderMode === 'priority' ? 'default' : 'outline'} size="sm" className="h-8"
+                        disabled={!settings.strictOrderPriority}
                         onClick={() => {
                           const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
                           const priorityList = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0
@@ -367,7 +369,7 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                 <div className="space-y-4 pl-4 border-l-2 border-orange-500/20">
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
-                      <Label htmlFor="max-auto-lengths" className="text-sm font-medium">最大定尺种类数量(1-6)</Label>
+                      <Label htmlFor="max-auto-lengths" className={`text-sm font-medium ${settings.usePurchaseOrderLengths ? 'text-black/35' : ''}`}>最大定尺种类数量(1-6)</Label>
                     </div>
                     <Input 
                       id="max-auto-lengths"
@@ -381,7 +383,8 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                         if (val > 6) val = 6;
                         updateSetting('maxAutoLengthsCount', val);
                       }}
-                      className="h-10 border-black/10 focus:border-orange-500"
+                      disabled={Boolean(settings.usePurchaseOrderLengths)}
+                      className={`h-10 border-black/10 focus:border-orange-500 ${settings.usePurchaseOrderLengths ? 'bg-slate-100 text-black/35 cursor-not-allowed' : ''}`}
                     />
                   </div>
                   
