@@ -14,7 +14,8 @@ import {
   Scissors, 
   Package, 
   Settings as SettingsIcon, 
-  Play, 
+  Play,
+  BookOpen, 
   Plus, 
   Trash2, 
   Download,
@@ -61,6 +62,7 @@ import { ProjectSettings } from "./components/ProjectSettings";
 import { ResultsView } from "./components/ResultsView";
 import { AIAdvisor } from "./components/AIAdvisor";
 import { PlanManagement } from "./components/PlanManagement";
+import { HelpDialog } from "./components/HelpDialog";
 import { ChatMessage, AISuggestion } from "./services/aiService";
 
 import { Progress } from "@/components/ui/progress";
@@ -91,6 +93,7 @@ const reportClientLog = (level: 'info' | 'warn' | 'error', type: string, message
 
 export default function App() {
   const [isAuthorized, setIsAuthorized] = useState<boolean>(true);
+  const [showHelp, setShowHelp] = useState<boolean>(false);
   const handleActivated = useCallback(() => {
     setIsAuthorized(true);
   }, []);
@@ -2789,6 +2792,10 @@ export default function App() {
                 <Save className="h-4 w-4" />
                 另存为
               </Button>
+              <Button variant="ghost" size="sm" className="gap-2 text-orange-700" onClick={() => setShowHelp(true)}>
+                <BookOpen className="h-4 w-4" />
+                使用帮助
+              </Button>
 
             </div>
             <div className="flex items-center gap-2">
@@ -3053,6 +3060,8 @@ export default function App() {
           </div>
         </Tabs>
       </main>
+
+      <HelpDialog open={showHelp} onClose={() => setShowHelp(false)} />
 
       <Toaster position="top-center" richColors closeButton />
 
