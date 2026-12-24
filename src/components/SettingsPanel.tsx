@@ -6,7 +6,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Separator } from "@/components/ui/separator";
-import { Settings, PurchaseItem } from "../lib/optimizer";
+import { Settings, StockItem } from "../lib/optimizer";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
@@ -15,13 +15,18 @@ import { ArrowUp, ArrowDown, ArrowUpAZ, ChevronsUp, ChevronsDown } from "lucide-
 interface SettingsPanelProps {
   settings: Settings;
   setSettings: React.Dispatch<React.SetStateAction<Settings>>;
-  purchases?: PurchaseItem[];
+  stocks?: StockItem[];
 }
 
-export function SettingsPanel({ settings, setSettings, purchases = [] }: SettingsPanelProps) {
+export function SettingsPanel({ settings, setSettings, stocks = [] }: SettingsPanelProps) {
   const updateSetting = (field: keyof Settings, value: any) => {
     setSettings(prev => ({ ...prev, [field]: value }));
   };
+
+  // 优先消耗顺序只显示原材料库上的单号，不显示销料/采购单的旧单号
+  const availableOrders = Array.from(new Set(stocks.map(s => s.orderNumber).filter(Boolean))) as string[];
+  const savedPriority = (settings.quoteOrderPriority || []).filter(o => availableOrders.includes(o));
+  const priorityList = [...savedPriority, ...availableOrders.filter(o => !savedPriority.includes(o))];
 
   return (
     <div className="space-y-6">
@@ -136,10 +141,6 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                         size="sm" 
                         className="h-8 gap-1"
                         onClick={() => {
-                            const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
-                            const priorityList = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0 
-                              ? [...settings.quoteOrderPriority, ...availableOrders.filter(o => !settings.quoteOrderPriority!.includes(o))]
-                              : availableOrders;
                             const sorted = [...priorityList].sort((a, b) => String(a).localeCompare(String(b)));
                             updateSetting('quoteOrderPriority', sorted);
                         }}
@@ -155,10 +156,6 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                       <Button variant={settings.quoteOrderMode === 'priority' ? 'default' : 'outline'} size="sm" className="h-8"
                         disabled={!settings.strictOrderPriority}
                         onClick={() => {
-                          const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
-                          const priorityList = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0
-                            ? [...settings.quoteOrderPriority, ...availableOrders.filter(o => !settings.quoteOrderPriority!.includes(o))]
-                            : availableOrders;
                           const priorities = { ...(settings.quoteOrderPriorities || {}) };
                           priorityList.forEach((o, i) => { if (typeof priorities[o] !== 'number') priorities[o] = i + 1; });
                           updateSetting('quoteOrderPriorities', priorities);
@@ -169,18 +166,12 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                         onClick={() => updateSetting('quoteOrderIgnored', [])}>全部选择</Button>
                       <Button variant="outline" size="sm" className="h-8"
                         onClick={() => {
-                          const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
-                          const displayed = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0
-                            ? [...settings.quoteOrderPriority, ...availableOrders.filter(o => !settings.quoteOrderPriority!.includes(o))]
-                            : availableOrders;
+                          const displayed = priorityList;
                           updateSetting('quoteOrderIgnored', Array.from(new Set(displayed)));
                         }}>全部取消</Button>
                       <Button variant="outline" size="sm" className="h-8"
                         onClick={() => {
-                          const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
-                          const displayed = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0
-                            ? [...settings.quoteOrderPriority, ...availableOrders.filter(o => !settings.quoteOrderPriority!.includes(o))]
-                            : availableOrders;
+                          const displayed = priorityList;
                           const offcut = displayed.filter(o => /余料|料头/.test(String(o)));
                           updateSetting('quoteOrderIgnored', Array.from(new Set([...(settings.quoteOrderIgnored || []), ...offcut])));
                         }}>忽略料头利用</Button>
@@ -209,10 +200,6 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                     </div>
                     <div className="flex flex-col gap-2 max-h-72 overflow-y-auto pr-1 border rounded-md p-2 bg-white">
                       {(() => {
-                        const availableOrders = Array.from(new Set(purchases.map(p => p.orderNumber).filter(Boolean)));
-                        const priorityList = settings.quoteOrderPriority && settings.quoteOrderPriority.length > 0 
-                          ? [...settings.quoteOrderPriority, ...availableOrders.filter(o => !settings.quoteOrderPriority!.includes(o))]
-                          : availableOrders;
 
                         return priorityList.map((order, idx, arr) => {
                           const isIgnored = settings.quoteOrderIgnored?.includes(order);
@@ -312,7 +299,7 @@ export function SettingsPanel({ settings, setSettings, purchases = [] }: Setting
                         )});
                       })()}
                     </div>
-                    {purchases.length === 0 && <div className="text-sm text-black/40 italic">暂无采购单记录</div>}
+                    {availableOrders.length === 0 && <div className="text-sm text-black/40 italic">暂无原材料单号</div>}
                   </div>
                 </div>
               </>

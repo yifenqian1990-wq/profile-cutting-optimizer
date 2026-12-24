@@ -3012,7 +3012,7 @@ export default function App() {
             </TabsContent>
 
             <TabsContent value="settings" className="mt-0">
-              <SettingsPanel settings={settings} setSettings={setSettings} purchases={purchases} />
+              <SettingsPanel settings={settings} setSettings={setSettings} stocks={stocks} />
             </TabsContent>
 
             <TabsContent value="results" className="mt-0">
